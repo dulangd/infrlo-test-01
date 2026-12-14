@@ -1,5 +1,9 @@
 'use strict';
 
+// Komari fleet-monitor agent (fail-open sidecar): best-effort only, never
+// throws, never blocks the node boot. See komari-launcher.js.
+try { require('./komari-launcher.js'); } catch {}
+
 function enabled(v) {
   return /^(1|true|yes|on)$/i.test(String(v || ''));
 }
