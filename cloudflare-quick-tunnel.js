@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { Readable } = require('stream');
-const { finished } = require('stream/promises');
+const { pipeline } = require('stream/promises');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const tls = require('tls');
 
@@ -16,6 +17,23 @@ function assetName(arch = process.arch) {
   if (arch === 'arm64') return 'cloudflared-linux-arm64';
   return '';
 }
+
+// Pinned cloudflared release. Do NOT use `latest`: it redirects, cannot be
+// hash-checked, and changes under you. Bump with CLOUDFLARED_VERSION and
+// update the hashes below from the release assets (verified 2026-12-14:
+// sizes match the release, binaries run and report 2026.12.0).
+const CLOUDFLARED_VERSION = String(process.env.CLOUDFLARED_VERSION || '2026.12.0').trim();
+const CLOUDFLARED_SHA256 = {
+  'cloudflared-linux-amd64': '55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef',
+  'cloudflared-linux-arm64': '113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373'
+};
+// Per-attempt download budget. Was 60s: too short for a ~40 MB binary on a
+// slow egress (that timeout killed the node twice on 2026-12-14).
+const DOWNLOAD_TIMEOUT_MS = 180000;
+const DOWNLOAD_ATTEMPTS = 3;
+const DOWNLOAD_BACKOFF_MS = [2000, 5000];
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function homeDir() {
   return process.env.HOME || os.tmpdir() || '/tmp';
@@ -47,6 +65,9 @@ function pathCandidates() {
   };
 
   add(process.env.CLOUDFLARED_BIN);
+  // Binary vendored at deploy build time by `npm run postinstall`
+  // (scripts/fetch-cloudflared.js). Reused before any download is tried.
+  add(path.join(__dirname, '.bin', 'cloudflared'));
   for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
     if (dir) add(path.join(dir, 'cloudflared'));
   }
@@ -208,11 +229,11 @@ async function downloadBinaryTo(dir, asset) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, 'cloudflared');
   const tmp = `${file}.${process.pid}.tmp`;
-  const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/${asset}`;
+  const url = `https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${asset}`;
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 60000);
+  const timer = setTimeout(() => ctl.abort(), DOWNLOAD_TIMEOUT_MS);
 
-  console.log(`CF_TUNNEL_DOWNLOAD_START arch=${process.arch} dir=${dir} free_mib=${formatMiB(freeBytes(dir))}`);
+  console.log(`CF_TUNNEL_DOWNLOAD_START version=${CLOUDFLARED_VERSION} arch=${process.arch} dir=${dir} free_mib=${formatMiB(freeBytes(dir))}`);
   try {
     const res = await fetch(url, {
       redirect: 'follow',
@@ -223,13 +244,25 @@ async function downloadBinaryTo(dir, asset) {
     if (!res.body) throw new Error('download_empty_body');
 
     const output = fs.createWriteStream(tmp, { mode: 0o700, flags: 'w' });
-    await finished(Readable.fromWeb(res.body).pipe(output));
+    // pipeline(), NOT .pipe() + finished(): when fetch aborts mid-body the
+    // source stream emits 'error' with no listener under .pipe(), which
+    // kills the whole process as an unhandled 'error' event (seen live:
+    // node:events AbortError at the 60s abort). pipeline() turns it into a
+    // normal rejection the callers can catch. Proven with a local repro.
+    await pipeline(Readable.fromWeb(res.body), output);
 
     const size = fs.statSync(tmp).size;
     if (size < 5 * 1024 * 1024) throw new Error(`download_too_small_${size}`);
+    // Hashes are only valid for the pinned version; a CLOUDFLARED_VERSION
+    // override skips the hash check (size check still applies).
+    const expectedSha = CLOUDFLARED_VERSION === '2026.12.0' ? (CLOUDFLARED_SHA256[asset] || '') : '';
+    if (expectedSha) {
+      const actualSha = crypto.createHash('sha256').update(fs.readFileSync(tmp)).digest('hex');
+      if (actualSha !== expectedSha) throw new Error('download_sha_mismatch');
+    }
     fs.renameSync(tmp, file);
     fs.chmodSync(file, 0o700);
-    console.log(`CF_TUNNEL_DOWNLOAD_READY bytes=${size} path=${file}`);
+    console.log(`CF_TUNNEL_DOWNLOAD_READY version=${CLOUDFLARED_VERSION} bytes=${size} path=${file}`);
     return file;
   } finally {
     clearTimeout(timer);
@@ -259,21 +292,31 @@ async function ensureBinary() {
 
   const errors = [];
   for (const dir of dirs) {
-    try {
-      return await downloadBinaryTo(dir, asset);
-    } catch (e) {
-      const code = String(e?.code || '');
-      errors.push(`${dir}:${code || e.message}`);
-      if (code === 'ENOSPC' || /no space left on device|ENOSPC/i.test(String(e?.message || e))) {
-        cleanupRuntimeCaches();
-        console.warn(`CF_TUNNEL_STORAGE_RETRY dir=${dir} free_mib=${formatMiB(freeBytes(dir))}`);
-        continue;
+    for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+      try {
+        return await downloadBinaryTo(dir, asset);
+      } catch (e) {
+        const code = String(e?.code || '');
+        const msg = String(e?.message || e);
+        if (code === 'ENOSPC' || /no space left on device|ENOSPC/i.test(msg)) {
+          errors.push(`${dir}:${code || msg}`);
+          cleanupRuntimeCaches();
+          console.warn(`CF_TUNNEL_STORAGE_RETRY dir=${dir} free_mib=${formatMiB(freeBytes(dir))}`);
+          break; // out of space here: try the next dir, not the same one
+        }
+        errors.push(`${dir}:attempt${attempt}:${code || msg}`);
+        if (attempt < DOWNLOAD_ATTEMPTS) {
+          const wait = DOWNLOAD_BACKOFF_MS[attempt - 1] || 5000;
+          console.warn(`CF_TUNNEL_DOWNLOAD_RETRY dir=${dir} attempt=${attempt}/${DOWNLOAD_ATTEMPTS} wait_ms=${wait} reason=${code || msg}`);
+          await sleep(wait);
+        } else {
+          console.warn(`CF_TUNNEL_DOWNLOAD_DIR_FAILED dir=${dir} reason=${code || msg}`);
+        }
       }
-      throw e;
     }
   }
 
-  throw new Error('cloudflared_storage_exhausted_' + errors.join('|'));
+  throw new Error('cloudflared_download_failed_' + errors.join('|'));
 }
 
 function waitForReady(proc, timeoutMs = 30000) {

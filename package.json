@@ -7,7 +7,8 @@
   "type": "commonjs",
   "scripts": {
     "start": "npm run check && node start.js",
-    "check": "node --check index.js && node --check start.js && node --check cloudflare-quick-tunnel.js && node --check cloudflare-named-tunnel.js && node --check public-selftest.js && node --check komari-launcher.js"
+    "check": "node --check index.js && node --check start.js && node --check cloudflare-quick-tunnel.js && node --check cloudflare-named-tunnel.js && node --check public-selftest.js && node --check komari-launcher.js && node --check scripts/fetch-cloudflared.js",
+    "postinstall": "node scripts/fetch-cloudflared.js"
   },
   "engines": {
     "node": ">=20"
