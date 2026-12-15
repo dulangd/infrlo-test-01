@@ -113,12 +113,36 @@ async function main() {
   const ok = await ensureAgent(rel);
   if (!ok) { log('agent binary unavailable, continuing with app only'); return; }
   try {
-    const logFd = fs.openSync(LOG_FILE, 'a');
     const child = spawn(AGENT, ['-e', endpoint, '-t', token, '-i', '12', '--disable-web-ssh', '--disable-auto-update'], {
       detached: true,
-      stdio: ['ignore', logFd, logFd],
+      stdio: ['ignore', 'pipe', 'pipe'],
       env: process.env,
     });
+    // Mirror the agent's stdout/stderr into the app console log (prefixed)
+    // AND the local log file. Before this change the agent wrote only to
+    // komari-agent.log, which Infrlo exposes nowhere — an agent that died
+    // or could not connect was invisible (seen 2026-12-14: started pid=94,
+    // zero output, never reported). The parent app is long-lived, so these
+    // pipes stay drained; the exit handler is the dead-agent signal.
+    const forward = (stream) => {
+      let buf = '';
+      stream.on('data', (chunk) => {
+        buf += String(chunk);
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).replace(/\r$/, '');
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const out = '[komari-agent] ' + line + '\n';
+          try { fs.appendFileSync(LOG_FILE, out); } catch (e) {}
+          try { process.stdout.write(out); } catch (e) {}
+        }
+      });
+    };
+    if (child.stdout) forward(child.stdout);
+    if (child.stderr) forward(child.stderr);
+    child.on('error', (e) => log('komari-agent spawn error: ' + e.message));
+    child.on('exit', (code, signal) => log('komari-agent exited code=' + code + ' signal=' + signal));
     child.unref();
     log('komari-agent started pid=' + child.pid);
   } catch (e) {
