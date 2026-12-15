@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
+const tls = require('tls');
 const { spawn } = require('child_process');
 
 const APP_ROOT = __dirname;
@@ -35,6 +36,33 @@ function log(msg) {
   const line = '[komari-launcher ' + new Date().toISOString() + '] ' + msg + '\n';
   try { fs.appendFileSync(LOG_FILE, line); } catch (e) { /* log is best-effort */ }
   try { process.stdout.write(line); } catch (e) { /* stdout may be gone */ }
+}
+
+// The Infrlo container has NO system CA store at all (the app's own
+// ensureCaBundle had to write one: CF_CA_BUNDLE_READY certificates=144).
+// The Go agent reads the system store, so it cannot verify the panel's
+// ZeroSSL chain (leaf -> ZeroSSL CA 2 -> Sectigo R46 -> USERTrust RSA CA)
+// and fails every call with x509 "certificate signed by unknown
+// authority" (seen 2026-12-15: agent boots, gets its IP, then loops
+// forever in POST fallback mode). The panel cert itself is fine — it
+// verifies OK from any normal system. Fix: write the same roots Node
+// ships (which include USERTrust RSA CA and Sectigo R46) to the exact
+// file the app's own ensureCaBundle uses, and hand it to the agent via
+// SSL_CERT_FILE, which Go honours on Linux. Never throws: on any failure
+// returns undefined and the spawn proceeds as before.
+function ensureAgentCaBundle() {
+  try {
+    const roots = Array.isArray(tls.rootCertificates) ? tls.rootCertificates.filter(Boolean) : [];
+    if (!roots.length) return undefined;
+    const home = process.env.HOME || os.tmpdir() || '/tmp';
+    const dir = path.join(home, '.infrlo-node');
+    const file = path.join(dir, 'ca-bundle.pem');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, roots.join('\n') + '\n', { mode: 0o600 });
+    return file;
+  } catch (e) {
+    return undefined;
+  }
 }
 
 function sha256File(file) {
@@ -112,11 +140,13 @@ async function main() {
   if (!endpoint || !token) { log('KOMARI_ENDPOINT/KOMARI_TOKEN not set, agent not started'); return; }
   const ok = await ensureAgent(rel);
   if (!ok) { log('agent binary unavailable, continuing with app only'); return; }
+  const caFile = ensureAgentCaBundle();
+  if (caFile) log('agent CA bundle ready: ' + caFile);
   try {
     const child = spawn(AGENT, ['-e', endpoint, '-t', token, '-i', '12', '--disable-web-ssh', '--disable-auto-update'], {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: { ...process.env, ...(caFile ? { SSL_CERT_FILE: caFile } : {}) },
     });
     // Mirror the agent's stdout/stderr into the app console log (prefixed)
     // AND the local log file. Before this change the agent wrote only to
